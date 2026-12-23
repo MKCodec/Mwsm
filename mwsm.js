@@ -3,7 +3,7 @@
 //******************************************************************
 const Playground = "00000000000";
 const Initialize = false;
-
+import { URL } from 'url';
 import {
 	createRequire
 } from 'module';
@@ -4521,73 +4521,93 @@ app.post('/sqlite-options', (req, res) => {
 
 // Send From Mikrotik
 app.get('/mikrotik/:pass/:to/:msg', async (req, res) => {
-	const {
-		to,
-		msg,
-		pass
-	} = req.params;
+	const { pass, to, msg } = req.params;
 
-	let isHid;
-	if (Boolean(Debug('OPTIONS').protect)) {
-		isHid = pass;
-	} else {
-		isHid = (!Debug('OPTIONS').token || Debug('OPTIONS').protect === undefined) ?
-			Password[1] :
-			Debug('OPTIONS').token;
-	}
+	const options = Debug('OPTIONS') || {};
+	const consoleCfg = Debug('CONSOLE') || {};
+	const appName = options.appname || 'Mwsm';
 
-	const Json = JSON.stringify({
-		"Mwsm": "/mikrotik",
-		"Main": "Mikrotik",
-		"Start": DateTime()
+	const isHid = Boolean(options.protect)
+		? pass
+		: (!options.token || options.protect === undefined
+			? Password[1]
+			: options.token);
+
+	const logMeta = JSON.stringify({
+		Mwsm: '/mikrotik',
+		Main: 'Mikrotik',
+		Start: DateTime()
 	});
-	console.error(Print.bg.blue, Print.fg.white, Json, Print.reset);
+	console.error(Print.bg.blue, Print.fg.white, logMeta, Print.reset);
 
-	let Contact = DDISet(to);
+	let contact = DDISet(to);
 	if (typeof Playground !== 'undefined' && validPhone(Playground)) {
-		Contact = DDISet(Playground);
+		contact = DDISet(Playground);
 	}
 
-	if (![Debug('OPTIONS').token, Password[1]].includes(isHid) || !validPhone(Contact)) {
-		console.error('> ' + Debug('OPTIONS').appname + ' : ' + Debug('CONSOLE').error);
-		return res.status(500).json({
-			Status: "Fail",
-			message: Debug('OPTIONS').appname + ' : ' + Debug('CONSOLE').error
+	const validToken = [options.token, Password[1]].includes(isHid);
+
+	let rawMessage = String(msg || '').trim();
+	try {
+		rawMessage = decodeURIComponent(rawMessage);
+	} catch (e) {}
+
+	if (!validToken || !validPhone(contact) || !rawMessage) {
+		console.error(`> ${appName} : ${consoleCfg.error}`);
+		return res.status(400).json({
+			Status: 'Fail',
+			message: `${appName} : ${consoleCfg.error}`
 		});
 	}
 
 	try {
-		const numberDetails = await client.getNumberId(Contact);
+		const numberDetails = await client.getNumberId(contact);
 		if (!numberDetails) {
-			console.error('> ' + Debug('OPTIONS').appname + ' : ' + Debug('CONSOLE').numberfail);
+			console.error(`> ${appName} : ${consoleCfg.numberfail}`);
 			return res.status(400).json({
-				Status: "Fail",
-				message: Debug('OPTIONS').appname + ' : ' + Debug('CONSOLE').numberfail
+				Status: 'Fail',
+				message: `${appName} : ${consoleCfg.numberfail}`
 			});
 		}
-		const WhatsApp = numberDetails._serialized;
 
-		const interval = Math.floor((Debug('OPTIONS').interval || 1000) + Math.random() * 1000);
-		await new Promise(resolve => setTimeout(resolve, interval));
+		const whatsappId = numberDetails._serialized;
 
-		await client.sendMessage(WhatsApp, msg);
+		const formattedBlocks = rawMessage
+			.replaceAll('\\n', '\r\n')
+			.replaceAll('|', '\r\n')
+			.replace(/\*\*(.*?)\*\*/g, '*$1*')
+			.split('##')
+			.map(part => part.trim())
+			.filter(part => part.length > 0);
 
-		console.error('> ' + Debug('OPTIONS').appname + ' : ' + Debug('CONSOLE').success);
+		const baseInterval = Number(options.interval) || 1000;
+
+		for (let i = 0; i < formattedBlocks.length; i++) {
+			const blockText = isEmoji(formattedBlocks[i]);
+			await client.sendMessage(whatsappId, blockText, { linkPreview: false });
+
+			if (i < formattedBlocks.length - 1) {
+				const interval = Math.floor(baseInterval + Math.random() * 1000);
+				await new Promise((resolve) => setTimeout(resolve, interval));
+			}
+		}
+
+		console.error(`> ${appName} : ${consoleCfg.success}`);
 		return res.json({
-			Status: "Success",
-			message: Debug('OPTIONS').appname + ' : ' + Debug('CONSOLE').success
+			Status: 'Success',
+			message: `${appName} : ${consoleCfg.success}`
 		});
-
 	} catch (err) {
-		console.error('> ' + Debug('OPTIONS').appname + ' : ' + Debug('CONSOLE').error, err);
-		WwjsVersion(false);
+		console.error(`> ${appName} : ${consoleCfg.error}`, err);
+		if (typeof WwjsVersion === 'function') {
+			WwjsVersion(false);
+		}
 		return res.status(500).json({
-			Status: "Fail",
-			message: Debug('OPTIONS').appname + ' : ' + Debug('CONSOLE').error
+			Status: 'Fail',
+			message: `${appName} : ${consoleCfg.error}`
 		});
 	}
 });
-
 
 // Force Message
 app.post('/force-message', [
@@ -6088,61 +6108,82 @@ app.post('/send-message', [
 
 
 // Html to PDF
-app.get('/build', [
-	body('uid').notEmpty()
+app.post('/build', [
+	body('uid').trim().notEmpty()
 ], async (req, res) => {
-	const errors = validationResult(req).formatWith(({
-		uid
-	}) => uid);
-
+	const errors = validationResult(req);
 	if (!errors.isEmpty()) {
 		return res.status(422).json({
 			status: false,
-			message: errors.mapped()
+			message: errors.array()
 		});
 	}
 
-	const GET = req.body.uid;
-	const parts = GET.split('=');
-	const UID = parts[parts.length - 1];
+
+        console.log('[BUILD IN]', { raw: req.body?.uid, type: typeof req.body?.uid });
+	writeLog('BUILD_IN', { raw: req.body?.uid, type: typeof req.body?.uid });
+
+	const rawUrl = String(req.body.uid).trim();
+	let UID = 'boleto';
+
+	try {
+		const parsed = new URL(rawUrl);
+		UID = parsed.searchParams.get('titulo') || parsed.searchParams.get('uuid') || UID;
+	} catch {
+		const parts = rawUrl.split('=');
+		UID = parts[parts.length - 1] || UID;
+	}
+
+	UID = String(UID).replace(/[^a-zA-Z0-9_-]/g, '') || 'boleto';
 
 	try {
 		htmlPDF.setOptions({
-			format: "A4",
-			timeout: 5000
+			format: 'A4',
+			timeout: 15000
 		});
 		htmlPDF.setAutoCloseBrowser(false);
 
-		const Buffer = await htmlPDF.create(GET);
-		const Patch = `${__dirname}/${UID}.pdf`;
-		await htmlPDF.writeFile(Buffer, Patch);
+		const pdfBuffer = await htmlPDF.create(rawUrl);
+		const filePath = path.join(__dirname, `${UID}.pdf`);
+		await htmlPDF.writeFile(pdfBuffer, filePath);
 
-		res.json({
-			Return: `http://${ip.address()}:${Debug('OPTIONS').access}/${UID}.pdf`
+		const protocol = isSslEnabled ? 'https' : 'http';
+		const host = isSslEnabled ? Debug('OPTIONS').domain : ip.address();
+		const port = Debug('OPTIONS').access;
+
+		return res.json({
+			status: true,
+			Return: `${protocol}://${host}:${port}/${UID}.pdf`
 		});
 	} catch (err) {
-		res.status(500).json({
+		console.error('Erro ao gerar PDF:', err);
+		return res.status(500).json({
 			status: false,
 			message: Debug('CONSOLE').error || err.message
 		});
 	} finally {
-		await htmlPDF.closeBrowser();
+		await htmlPDF.closeBrowser().catch(() => {});
 	}
 });
 
 const Build = async (SET) => {
 	try {
-		const response = await axios.get(`http://${ip.address()}:${Debug('OPTIONS').access}/build`, {
-			data: {
-				uid: SET
-			}
+		const protocol = isSslEnabled ? 'https' : 'http';
+		const host = '127.0.0.1';
+		const port = process.env.PORT || Debug('OPTIONS').access;
+
+		const response = await axios.post(`${protocol}://${host}:${port}/build`, {
+			uid: SET
+		}, {
+			timeout: 20000,
+			httpsAgent: isSslEnabled ? new https.Agent({ rejectUnauthorized: false }) : undefined
 		});
+
 		return response.data?.Return || false;
-	} catch (err) {
+	} catch {
 		return false;
 	}
 };
-
 
 
 // ==================================================
